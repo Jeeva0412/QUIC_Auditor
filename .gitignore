@@ -1,0 +1,19 @@
+# Python bytecode (compiled files)
+__pycache__/
+*.py[cod]
+
+# Virtual Environments (where your libraries live)
+venv/
+.venv/
+env/
+
+# Environment variables (sensitive keys/secrets)
+.env
+
+# VS Code specific settings
+.vscode/
+
+# Distribution / Build folders
+dist/
+build/
+*.egg-info/
