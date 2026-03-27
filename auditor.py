@@ -1,73 +1,135 @@
-import pyshark
+from scapy.all import sniff, IP, UDP, Raw
 import time
-import asyncio
+import csv
+import os
+from collections import deque, defaultdict
 
-# --- Configuration ---
-INTERFACE = 'Wi-Fi' 
-TSHARK_PATH = r'C:\Program Files\Wireshark\tshark.exe'
+# --- Research Parameters ---
+LOG_FILE = "quic_research_data.csv"
+OVERLAP_WINDOW = 5.0  # Increased to 5 seconds to account for human copy-paste speed
+MAX_IAT_HISTORY = 100  # Keep recent inter-arrival times for avg computation
 
-# --- The State Manager ---
+# --- State Manager ---
 active_sessions = {}
+iat_history = defaultdict(lambda: deque(maxlen=MAX_IAT_HISTORY))  # Track inter-arrival times per CID
 
-def audit_quic_packet(packet):
-    try:
-        # --- DEBUG TRAP: Catch the attacker even if the payload is malformed ---
-        if 'IP' in packet and packet.ip.src == '13.37.13.37':
-            print(f"\n[!] WARNING: Raw packet detected from attacker IP (13.37.13.37)!")
-            if 'QUIC' not in packet:
-                print("    -> Note: Wireshark flagged the payload as malformed QUIC, but we caught it anyway.")
-        # -----------------------------------------------------------------------
+def init_log():
+    if not os.path.isfile(LOG_FILE):
+        with open(LOG_FILE, 'a', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(['timestamp', 'event_type', 'cid', 'src_ip', 'old_ip', 'delta_t', 'packet_count', 'avg_iat', 'label'])
 
-        if 'QUIC' in packet:
-            src_ip = packet.ip.src
+def log_event(event_type, cid, src_ip, old_ip, delta_t, packet_count, avg_iat, label):
+    """Log event with ML-ready features."""
+    with open(LOG_FILE, 'a', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            time.strftime('%Y-%m-%d %H:%M:%S'),
+            event_type,
+            cid,
+            src_ip,
+            old_ip if old_ip else "",
+            round(delta_t, 6),
+            packet_count,
+            round(avg_iat, 6),
+            label
+        ])
+
+init_log()
+
+def process_packet(packet):
+    current_time = time.time()
+
+    if packet.haslayer(UDP) and packet.haslayer(Raw) and packet[UDP].dport == 443:
+        raw_payload = bytes(packet[Raw].load)
+        if len(raw_payload) < 10: return
+
+        header_byte = raw_payload[0]
+        try:
+            if header_byte & 0x80: 
+                dcid_len = raw_payload[5]
+                dcid = raw_payload[6:6+dcid_len].hex()
+            elif header_byte & 0x40:
+                dcid = raw_payload[1:9].hex()
+            else: return
+
+            src_ip = packet[IP].src
+
+            if dcid not in active_sessions:
+                active_sessions[dcid] = {
+                    'active_ips': {},
+                    'last_ip': src_ip,
+                    'attack_flagged': False,
+                    'p_count': 0,
+                    'start_time': current_time,
+                    'last_packet_time': current_time
+                }
+                print(f"[+] Tracking CID: {dcid}")
             
-            # Safely try to get the DCID
-            if hasattr(packet.quic, 'dcid'):
-                dcid = packet.quic.dcid.replace(':', '') 
-                current_time = time.time()
+            session = active_sessions[dcid]
+            session['p_count'] += 1
+            session['active_ips'][src_ip] = current_time
 
-                if dcid in active_sessions:
-                    known_ip = active_sessions[dcid]['current_ip']
+            # Compute inter-arrival time (time since last packet for this CID)
+            iat = current_time - session['last_packet_time']
+            iat_history[dcid].append(iat)
+            session['last_packet_time'] = current_time
 
-                    # --- MIGRATION & SESSION CLONING LOGIC ---
-                    if src_ip != known_ip:
-                        time_diff = current_time - active_sessions[dcid]['last_seen']
-                        
-                        print(f"\n[!] MIGRATION DETECTED [!]")
-                        print(f"    Session ID: {dcid}")
-                        print(f"    Old IP:     {known_ip}")
-                        print(f"    New IP:     {src_ip}")
-                        
-                        # Heuristic: If it migrated in under 0.5 seconds, it's an attack
-                        if time_diff < 0.5:
-                            print(f"    [CRITICAL] SESSION CLONING ATTACK DETECTED!")
-                            print(f"    Concurrent overlap: {time_diff:.4f} seconds")
-                        else:
-                            print(f"    [INFO] Legitimate network migration. Gap: {time_diff:.2f} seconds")
-                        
-                        active_sessions[dcid]['current_ip'] = src_ip
+            # Compute average IAT
+            avg_iat = sum(iat_history[dcid]) / len(iat_history[dcid]) if iat_history[dcid] else 0.0
+            
+            # Compute delta_t (time elapsed since session start)
+            delta_t = current_time - session['start_time']
 
-                else:
-                    active_sessions[dcid] = {'current_ip': src_ip, 'last_seen': current_time}
-                    print(f"[+] New QUIC session tracked: {dcid[:8]}... from {src_ip}")
+            # --- TARGETING RADAR ---
+            # Prints when a stream is actively transmitting so you know what to attack
+            if session['p_count'] % 20 == 0:
+                print(f"\n[>>>] HOT STREAM: {dcid}")
+                print(f"    [!] Fire attacker.py at this ID NOW!")
+                print(f"    Packets: {session['p_count']}, Avg IAT: {avg_iat:.4f}s, Delta T: {delta_t:.2f}s")
 
-                active_sessions[dcid]['last_seen'] = current_time
+            # Fade out old IPs (Increased to 5 seconds)
+            stale_ips = [ip for ip, ts in session['active_ips'].items() if current_time - ts > OVERLAP_WINDOW]
+            for ip in stale_ips:
+                del session['active_ips'][ip]
 
-    except Exception:
-        pass
+            # --- THE OVERLAP CLASSIFIER ---
+            current_active_count = len(session['active_ips'])
 
-print(f"[*] Starting QUIC Auditor on interface: {INTERFACE}")
-print("[*] Waiting for traffic...")
+            if current_active_count > 1:
+                if not session['attack_flagged']:  
+                    print(f"\n[!!!] CRITICAL_ATTACK: Session Cloning Detected!")
+                    print(f"    CID: {dcid}")
+                    print(f"    Overlapping IPs: {list(session['active_ips'].keys())}")
+                    log_event(
+                        "HIJACK", dcid, src_ip,
+                        session['last_ip'],
+                        delta_t, session['p_count'], avg_iat,
+                        "CRITICAL_ATTACK"
+                    )
+                    session['attack_flagged'] = True
+            
+            elif current_active_count == 1 and src_ip != session['last_ip']:
+                print(f"\n[+] LEGIT_MIGRATION: Clean Network Handover")
+                print(f"    CID: {dcid}")
+                print(f"    Route: {session['last_ip']} -> {src_ip}")
+                print(f"    Metrics: Packets={session['p_count']}, Avg IAT={avg_iat:.4f}s, Delta T={delta_t:.2f}s")
+                log_event(
+                    "ROAMING", dcid, src_ip,
+                    session['last_ip'],
+                    delta_t, session['p_count'], avg_iat,
+                    "LEGIT_MIGRATION"
+                )
+                session['last_ip'] = src_ip
+                session['attack_flagged'] = False
 
-try:
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-except Exception as e:
-    pass
+        except Exception as e:
+            pass
 
-try:
-    capture = pyshark.LiveCapture(interface=INTERFACE, bpf_filter='udp port 443', tshark_path=TSHARK_PATH)
-    for packet in capture.sniff_continuously():
-        audit_quic_packet(packet)
-except KeyboardInterrupt:
-    print("\n[*] Auditor stopped.")
+# --- Execution ---
+print("[*] Starting QUIC Auditor (Overlap + Radar Mode)...")
+while True:
+    try:
+        sniff(filter="udp port 443", prn=process_packet, store=0)
+    except Exception as e:
+        time.sleep(1)
